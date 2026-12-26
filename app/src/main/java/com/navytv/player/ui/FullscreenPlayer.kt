@@ -8,7 +8,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -18,8 +20,13 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.animation.core.Animatable
+import androidx.compose.foundation.layout.offset
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.foundation.focusable
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
@@ -49,19 +56,26 @@ fun FullscreenPlayer(
 
     LaunchedEffect(showInfo, stamp) {
         if (showInfo) {
-            delay(5000)
+            delay(10000)
             showInfo = false
         }
     }
 
+    // the fullscreen screen has to hold focus itself, otherwise the D-pad reaches nothing
+    val rootFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    LaunchedEffect(overlay) { if (overlay == 0) runCatching { rootFocus.requestFocus() } }
     Box(
         Modifier
             .fillMaxSize()
             .background(Color.Black)
+            .focusRequester(rootFocus)
+            .focusable()
             .onPreviewKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (event.key) {
                     Key.Back -> {
+                        // the tree climbs one level per press, so it gets Back first
+                        if (overlay == 1) return@onPreviewKeyEvent false
                         // back closes the overlay, then the banner, and only then leaves the player
                         when {
                             overlay != 0 -> overlay = 0
@@ -86,13 +100,20 @@ fun FullscreenPlayer(
                         return@onPreviewKeyEvent true
                     }
                     Key.DirectionLeft -> {
-                        // left opens the section card first; the tree comes from the card's TV row
-                        overlay = if (overlay == 3) 0 else 3
+                        // the tree owns left while it is open: it goes back one level
+                        if (overlay == 1) return@onPreviewKeyEvent false
+                        // left is the channel list over the picture, the channel keeps playing
+                        overlay = 1
+                        return@onPreviewKeyEvent true
+                    }
+                    Key.Menu -> {
+                        // the player's own options (picture, audio, subtitles) live on Menu
+                        overlay = if (overlay == 2) 0 else 2
                         return@onPreviewKeyEvent true
                     }
                     Key.DirectionRight -> {
-                        // right opens the player options, right again closes them
-                        overlay = if (overlay == 2) 0 else 2
+                        // right is the channel card menu (channels, movies, shows, settings)
+                        overlay = if (overlay == 3) 0 else 3
                         return@onPreviewKeyEvent true
                     }
                     else -> {
@@ -121,6 +142,16 @@ fun FullscreenPlayer(
         if (showInfo && overlay == 0) {
             TvOsd(ui.toOsd(), Modifier.align(Alignment.BottomCenter), accent)
         }
+        // a stream that failed says so on the picture, not only in the diagnostics
+        if (ui.error != null && overlay == 0) {
+            Box(
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 40.dp)
+                    .background(Color(0xE6141414), androidx.compose.foundation.shape.RoundedCornerShape(6.dp))
+                    .padding(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                androidx.compose.material3.Text(ui.error!!, color = Color(0xFFE8E8E8), fontSize = 15.sp)
+            }
+        }
         if (overlay == 3) {
             CardMenuOverlay(
                 accent = accent,
@@ -133,6 +164,7 @@ fun FullscreenPlayer(
         }
         if (overlay == 1) {
             ChannelTreeOverlay(
+                flat = true,
                 ui = ui,
                 accent = accent,
                 onPick = { channel ->
@@ -162,19 +194,73 @@ fun FullscreenPlayer(
 
 
 /**
- * The light splash: the name, one accent line and where it is. No spinner, no progress bar that
- * can lie, and it is on screen only while the first init runs - the controller lifts it after
- * three seconds at the latest, whatever happened.
+ * The splash: his four artwork layers, animated the way he approved it - the frame scales in, the
+ * triangle follows, the leaf drops in and flutters about its stem, the wordmark fades up, then the
+ * whole thing holds still. 2.0s, then the controller lifts it. Layers keep their own alpha, so the
+ * leaf's soft edge and shadow stay translucent over the triangle.
  */
 @Composable
 fun StartupSplash(accent: Color) {
+    val clock = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        clock.animateTo(2.0f, androidx.compose.animation.core.tween(2000, easing = androidx.compose.animation.core.LinearEasing))
+    }
+    val t = clock.value
+    fun ease(x: Float): Float { val c = x.coerceIn(0f, 1f); return 1f - (1f - c) * (1f - c) * (1f - c) }
+    fun clamp01(x: Float) = x.coerceIn(0f, 1f)
+
+    // the mark is 740 x 939 units: his mockup scaled so the frame is 740 wide
+    val U = 939f
+    val frameAlpha = clamp01(t / 0.18f)
+    val frameScale = 0.90f + 0.10f * ease(t / 0.50f)
+    val triP = clamp01((t - 0.25f) / 0.50f)
+    val triScale = 0.55f + 0.45f * ease(triP)
+    val triAlpha = clamp01(triP * 2.5f)
+    val leafP = clamp01((t - 0.55f) / 0.40f)
+    val leafAlpha = clamp01(leafP * 2.2f)
+    // flutter: 2.6 diminishing swings about the stem end, settled at 1.50s
+    var flutterAngle = 0f
+    var breath = 1f
+    if (t > 0.95f && t < 1.50f) {
+        val u = (t - 0.95f) / 0.55f
+        val win = 1f - u * u * (3f - 2f * u)
+        flutterAngle = 5.5f * win * kotlin.math.sin((2.0 * Math.PI * 2.6 * u).toFloat())
+        breath = 1f + 0.022f * win * kotlin.math.sin((2.0 * Math.PI * 1.3 * u + 0.6).toFloat())
+    }
+    val leafScale = (0.86f + 0.14f * ease(leafP)) * breath
+    val wordP = clamp01((t - 1.05f) / 0.50f)
+
     Box(Modifier.fillMaxSize().background(Color(0xFF08080A)), contentAlignment = Alignment.Center) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Label("Eco TV", 34.sp, Color.White, androidx.compose.ui.text.font.FontWeight.Bold)
-            Spacer(Modifier.height(10.dp))
-            Box(Modifier.width(64.dp).height(3.dp).background(accent))
-            Spacer(Modifier.height(10.dp))
-            Label("جاري التشغيل", 12.sp, Color(0xFF9A9A9A))
+        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxHeight(0.87f)) {
+            val unit = (maxHeight / U)
+            val w = unit * 740f
+            val h = maxHeight
+            Box(Modifier.width(w).height(h)) {
+                @Composable fun layer(res: Int, x: Float, y: Float, lw: Float, scale: Float, alpha: Float,
+                          originX: Float = 0.5f, originY: Float = 0.5f, rotate: Float = 0f, dy: Float = 0f) {
+                    if (alpha <= 0.001f) return
+                    androidx.compose.foundation.Image(
+                        painter = androidx.compose.ui.res.painterResource(id = res),
+                        contentDescription = null,
+                        modifier = Modifier
+                            .offset(x = unit * x, y = unit * (y + dy))
+                            .width(unit * lw)
+                            .graphicsLayer {
+                                this.alpha = alpha
+                                scaleX = scale; scaleY = scale
+                                rotationZ = rotate
+                                transformOrigin = androidx.compose.ui.graphics.TransformOrigin(originX, originY)
+                            },
+                        contentScale = androidx.compose.ui.layout.ContentScale.FillWidth
+                    )
+                }
+                layer(com.navytv.player.R.drawable.splash_frame, 0f, 65.3f, 740f, frameScale, frameAlpha)
+                layer(com.navytv.player.R.drawable.splash_tri, 159.5f, 0f, 500f, triScale, triAlpha, dy = 14f * (1f - ease(triP)))
+                layer(com.navytv.player.R.drawable.splash_leaf, 158.6f, 187.1f, 300.7f, leafScale, leafAlpha,
+                      originX = 0.014f, originY = 0.99f, rotate = flutterAngle, dy = -16f * (1f - ease(leafP)))
+                layer(com.navytv.player.R.drawable.splash_word, 48.6f, 698.7f, 661f, 0.94f + 0.06f * ease(wordP),
+                      clamp01(wordP * 1.6f), dy = 26f * (1f - ease(wordP)))
+            }
         }
     }
 }

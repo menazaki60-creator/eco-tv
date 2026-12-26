@@ -37,6 +37,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import kotlinx.coroutines.delay
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -92,6 +93,7 @@ fun ChannelListScreen(
     focusedKey: String? = null,
     onChannel: (Channel) -> Unit,
     onSettings: () -> Unit,
+    onGuideScreen: () -> Unit = {},
     onLinkGuide: () -> Unit,
     onNeedVod: () -> Unit = {},
     onNeedSeries: () -> Unit = {},
@@ -107,7 +109,11 @@ fun ChannelListScreen(
     onFocusChannel: (Channel) -> Unit = {},
     initialSection: String? = null,
     onSectionConsumed: () -> Unit = {},
-    initialMenuOpen: Boolean = false
+    initialMenuOpen: Boolean = false,
+    /** kept above this screen so the list is where he left it after playback */
+    listState: androidx.compose.foundation.lazy.LazyListState? = null,
+    listSig: String = "",
+    onListSig: (String) -> Unit = {}
 ) {
     var tab by remember { mutableStateOf(Tab.All) }
     var openGroup by remember { mutableStateOf<String?>(null) }
@@ -127,6 +133,17 @@ fun ChannelListScreen(
     }
 
     fun switchTo(t: Tab) {
+        if (t == Tab.Guide) {
+            menuOpen = false
+            onGuideScreen()
+            return
+        }
+        if (t == Tab.Settings) {
+            // Settings is its own screen, not a list tab
+            menuOpen = false
+            onSettings()
+            return
+        }
         tab = t
         openGroup = null
         groupsOpen = false
@@ -208,6 +225,9 @@ fun ChannelListScreen(
                 openGroup = openGroup,
                 groupsOpen = groupsOpen,
                 focusedKey = focusedKey,
+                listState = listState,
+                listSig = listSig,
+                onListSig = onListSig,
                 onChannel = onChannel,
                 onFocusChannel = onFocusChannel,
                 onGroup = { name ->
@@ -346,6 +366,9 @@ private fun ContentList(
     openGroup: String?,
     groupsOpen: Boolean,
     focusedKey: String?,
+    listState: androidx.compose.foundation.lazy.LazyListState? = null,
+    listSig: String = "",
+    onListSig: (String) -> Unit = {},
     onChannel: (Channel) -> Unit,
     onFocusChannel: (Channel) -> Unit,
     onGroup: (String) -> Unit,
@@ -358,7 +381,7 @@ private fun ContentList(
         if (groupsOpen) {
             out.add(Item.GroupRow("المفضلة", ui.favourites.size))
             out.add(Item.GroupRow("كل القنوات", ui.channels.size))
-            for ((n, list) in ui.channels.groupBy { it.group }.toList().sortedBy { it.first.lowercase() }) {
+            for ((n, list) in ui.channels.groupBy { it.group }.toList().let { g -> com.navytv.player.data.GroupOrder.sort(g) { it.first } }) {
                 out.add(Item.GroupRow(n, list.size))
             }
             return@remember out
@@ -367,13 +390,13 @@ private fun ContentList(
             Tab.Groups -> {
                 val g = openGroup
                 if (g != null) ui.channels.filter { it.group == g }.forEach { out.add(Item.Row(it)) }
-                else ui.channels.groupBy { it.group }.toList().sortedBy { it.first.lowercase() }
+                else ui.channels.groupBy { it.group }.toList().let { g -> com.navytv.player.data.GroupOrder.sort(g) { it.first } }
                     .forEach { out.add(Item.GroupRow(it.first, it.second.size)) }
             }
             Tab.Favourites -> ui.channels.filter { ui.favourites.contains(it.key) }.forEach { out.add(Item.Row(it)) }
             Tab.Movies -> {
                 val expanded = openGroup ?: ui.vod.firstOrNull()?.group
-                for ((n, list) in ui.vod.groupBy { it.group }.toList().sortedBy { it.first.lowercase() }) {
+                for ((n, list) in ui.vod.groupBy { it.group }.toList().let { g -> com.navytv.player.data.GroupOrder.sort(g) { it.first } }) {
                     out.add(Item.GroupRow(n, list.size))
                     if (n == expanded) list.forEach { out.add(Item.Row(it)) }
                 }
@@ -387,7 +410,7 @@ private fun ContentList(
                     }
                 } else {
                     val expanded = openGroup ?: ui.series.firstOrNull()?.group
-                    for ((n, list) in ui.series.groupBy { it.group }.toList().sortedBy { it.first.lowercase() }) {
+                    for ((n, list) in ui.series.groupBy { it.group }.toList().let { g -> com.navytv.player.data.GroupOrder.sort(g) { it.first } }) {
                         out.add(Item.GroupRow(n, list.size))
                         if (n == expanded) list.forEach { out.add(Item.SeriesRow(it)) }
                     }
@@ -400,7 +423,7 @@ private fun ContentList(
             else -> {
                 // Live: an accordion. Groups closed, the group he is in open, its channels inline.
                 val expanded = openGroup ?: ui.current?.group
-                for ((n, list) in ui.channels.groupBy { it.group }.toList().sortedBy { it.first.lowercase() }) {
+                for ((n, list) in ui.channels.groupBy { it.group }.toList().let { g -> com.navytv.player.data.GroupOrder.sort(g) { it.first } }) {
                     out.add(Item.GroupRow(n, list.size))
                     if (n == expanded) list.forEach { out.add(Item.Row(it)) }
                 }
@@ -417,8 +440,20 @@ private fun ContentList(
         }
         return if (openGroup == null) name == auto else name == openGroup
     }
-    val state = rememberLazyListState()
-    LaunchedEffect(tab, openGroup, groupsOpen) { runCatching { state.scrollToItem(0) } }
+    val state = listState ?: rememberLazyListState()
+    val curFocus = remember { FocusRequester() }
+    // reset to the top only when he actually moves between sections, never when the screen comes
+    // back from playback: the signature lives above this composable so it survives that
+    val sig = "$tab|$openGroup|$groupsOpen"
+    LaunchedEffect(sig) {
+        if (sig != listSig) {
+            onListSig(sig)
+            runCatching { state.scrollToItem(0) }
+        } else {
+            delay(40)
+            runCatching { curFocus.requestFocus() }
+        }
+    }
     LaunchedEffect(ui.current?.key) {
         if (tab == Tab.All && !groupsOpen && openGroup == null) {
             val idx = items.indexOfFirst { it is Item.Row && it.channel.key == ui.current?.key }
@@ -437,6 +472,10 @@ private fun ContentList(
                     tab == Tab.Series && ui.seriesDetailError != null -> ui.seriesDetailError!!
                     tab == Tab.Series && ui.seriesError != null -> ui.seriesError!!
                     tab == Tab.Series -> "لا مسلسلات بعد"
+                    tab == Tab.Guide && ui.guideError != null -> "تعذر تحميل الدليل"
+                    tab == Tab.Guide && !ui.guideReady -> "الدليل قيد التحميل"
+                    tab == Tab.Guide -> "لا برامج لهذه القناة"
+                    ui.channels.isEmpty() && (ui.loading || ui.refreshing) -> "جاري التحميل"
                     ui.channels.isEmpty() -> "لا توجد قنوات بعد"
                     else -> "لا قنوات"
                 },
@@ -460,6 +499,7 @@ private fun ContentList(
                     accent = accent,
                     playing = ui.current?.key == item.channel.key,
                     focusedForced = focusedKey == item.channel.key,
+                    focusReq = if (item.channel.key == ui.current?.key) curFocus else null,
                     onFocus = { onFocusChannel(item.channel) },
                     onClick = { if (tab == Tab.Guide) onGuideChannel(item.channel) else onChannel(item.channel) }
                 )
@@ -536,6 +576,7 @@ private fun ChannelRow(
     accent: Color,
     playing: Boolean,
     focusedForced: Boolean,
+    focusReq: FocusRequester? = null,
     onFocus: () -> Unit = {},
     onClick: () -> Unit
 ) {
@@ -544,6 +585,7 @@ private fun ChannelRow(
     Column(Modifier.fillMaxWidth().background(if (on) accent.copy(alpha = 0.30f) else Color.Transparent)) {
         Row(
             Modifier.fillMaxWidth().height(42.dp)
+                .then(if (focusReq != null) Modifier.focusRequester(focusReq) else Modifier)
                 .onFocusChanged {
                     focused = it.isFocused
                     if (it.isFocused) onFocus()

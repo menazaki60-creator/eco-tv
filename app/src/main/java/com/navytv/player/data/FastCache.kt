@@ -99,7 +99,7 @@ object FastCache {
         val normalized = HashMap<String, String>()
         for (id in channelIds) {
             val byName = GuideMatcher.normalize(names[id] ?: id)
-            if (byName.isNotEmpty()) normalized[byName] = id
+            if (byName.isNotEmpty()) { normalized[byName] = id; normalized[byName.replace(" ", "")] = id }
             val byId = GuideMatcher.normalize(id)
             if (byId.isNotEmpty() && byId != byName) normalized[byId] = id
         }

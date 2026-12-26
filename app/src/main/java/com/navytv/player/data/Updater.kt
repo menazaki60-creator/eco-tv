@@ -10,23 +10,45 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
 
 /**
- * In-app update from the app's own GitHub releases. The check is a single small request made in
- * the background; nothing here touches the main thread, and a failed check is silent - a TV that
- * cannot reach GitHub must still open and play.
+ * In-app update from a manifest the app owns. The check is one small request in the background and
+ * a failed check is silent: a TV with no internet must still open and play.
+ *
+ * The manifest lives in his own Google Drive and is updated in place, so its URL never changes:
+ *   { "versionCode": 26, "versionName": "1.10.0", "notes": "...", "size": 50528034,
+ *     "sha256": "…", "parts": [ { "id": "<drive file id>", "size": 16000000 }, … ] }
+ * Drive serves large binaries behind a "can't scan for viruses" page, so every download follows
+ * that page once with its confirm token. Parts are joined and the whole file is checked against
+ * the sha256 before anything is offered to the installer.
  */
 object Updater {
 
-    /** the repository the app updates itself from */
+    /** the repository the app's issue reports point at */
     const val OWNER = "menazaki60-creator"
     const val REPO = "eco-tv"
 
+    /** the manifest file in his Drive; the id is stable because the file is updated, not replaced */
+    const val MANIFEST_ID = "1RZOe39e6NuvvfRUAOxwnXRC-aOMX_XxR"
+    private const val DRIVE = "https://drive.usercontent.google.com/download?id="
+
+    /** where the last attempt stopped, and what came back instead of the file */
+    @Volatile var lastStep: String? = null
+    @Volatile var lastDetail: String? = null
+
+    private fun firstLine(html: String): String =
+        html.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }?.take(90) ?: "empty page"
+
     data class Release(
+        val versionCode: Int,
         val version: String,
-        val apkUrl: String,
-        val sizeBytes: Long,
-        val notes: String
+        val notes: String,
+        val size: Long,
+        val sha256: String,
+        val parts: List<Pair<String, Long>>
     )
 
     /** true when [candidate] is newer than the version on the device */
@@ -43,36 +65,125 @@ object Updater {
         return false
     }
 
+    private fun readAll(conn: HttpURLConnection): ByteArray {
+        conn.connectTimeout = 15000
+        conn.readTimeout = 60000
+        conn.instanceFollowRedirects = true
+        conn.setRequestProperty("User-Agent", "EcoTV")
+        return conn.inputStream.use { it.readBytes() }
+    }
+
+    /**
+     * Drive answers a large binary with an HTML "can't scan this file" page that carries a confirm
+     * token and a uuid. Read them and ask once more; a second HTML answer means a real failure.
+     */
+    private fun fetch(url: String): ByteArray {
+        var conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 15000
+        conn.readTimeout = 60000
+        conn.instanceFollowRedirects = true
+        conn.setRequestProperty("User-Agent", "EcoTV")
+        val code = runCatching { conn.responseCode }.getOrDefault(0)
+        if (code !in 200..299) error("HTTP $code")
+        var body = readAll(conn)
+        fun looksLikePage(b: ByteArray): Boolean {
+            var i = 0
+            while (i < b.size && (b[i] == ' '.code.toByte() || b[i] == '\n'.code.toByte() || b[i] == '\r'.code.toByte() || b[i] == '\t'.code.toByte())) i++
+            return i < b.size && b[i] == '<'.code.toByte()
+        }
+        if (looksLikePage(body)) {
+            val html = String(body, Charsets.UTF_8)
+            val uuid = Regex("uuid=([0-9a-fA-F-]{8,})").find(html)?.groupValues?.get(1)
+                ?: Regex("name=\"uuid\" value=\"([^\"]+)\"").find(html)?.groupValues?.get(1)
+            val confirm = Regex("name=\"confirm\" value=\"([^\"]*)\"").find(html)?.groupValues?.get(1) ?: "t"
+            val next = if (uuid != null) "$url&confirm=$confirm&uuid=$uuid" else "$url&confirm=$confirm"
+            conn = URL(next).openConnection() as HttpURLConnection
+            conn.connectTimeout = 15000
+            conn.readTimeout = 60000
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", "EcoTV")
+            val code2 = runCatching { conn.responseCode }.getOrDefault(0)
+            body = readAll(conn)
+            if (code2 !in 200..299) error("HTTP $code2")
+            if (looksLikePage(body)) error("page: " + firstLine(String(body, Charsets.UTF_8)))
+        }
+        return body
+    }
+
     suspend fun latest(): Release? = withContext(Dispatchers.IO) {
         runCatching {
-            val body = Http.fetchText("https://api.github.com/repos/$OWNER/$REPO/releases/latest")
-            val o = JSONObject(body)
-            val tag = o.optString("tag_name").ifBlank { return@runCatching null }
-            val assets = o.optJSONArray("assets") ?: return@runCatching null
-            var url: String? = null
-            var size = 0L
-            for (i in 0 until assets.length()) {
-                val a = assets.optJSONObject(i) ?: continue
-                val name = a.optString("name")
-                if (name.endsWith(".apk", true)) {
-                    url = a.optString("browser_download_url")
-                    size = a.optLong("size")
-                    break
-                }
+            lastStep = "manifest"; lastDetail = null
+            val o = JSONObject(String(fetch(DRIVE + MANIFEST_ID + "&export=download"), Charsets.UTF_8))
+            val partsArray = o.optJSONArray("parts") ?: return@runCatching null
+            val ids = ArrayList<Pair<String, Long>>()
+            for (i in 0 until partsArray.length()) {
+                val o2 = partsArray.optJSONObject(i) ?: continue
+                val id = o2.optString("id")
+                if (id.isNotBlank()) ids.add(id to o2.optLong("size", 0L))
             }
-            val apk = url ?: return@runCatching null
-            Release(tag.removePrefix("v"), apk, size, o.optString("body"))
+            if (ids.isEmpty()) return@runCatching null
+            Release(
+                versionCode = o.optInt("versionCode", 0),
+                version = o.optString("versionName"),
+                notes = o.optString("notes"),
+                size = o.optLong("size", 0),
+                sha256 = o.optString("sha256"),
+                parts = ids
+            )
         }.getOrNull()
     }
 
-    /** downloads the release apk to the app's own cache and returns the file */
+    private fun sha256(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Downloads every part to the app's own cache, joins them, and only returns a file whose
+     * sha256 matches the manifest. Any failure deletes everything it wrote, so a half download is
+     * never left behind and never offered to the installer.
+     */
     suspend fun download(release: Release, onProgress: (Int) -> Unit): File? = withContext(Dispatchers.IO) {
-        runCatching {
-            val target = File(File(System.getProperty("java.io.tmpdir") ?: "/tmp"), "eco-tv-${release.version}.apk")
-            Http.download(release.apkUrl, target)
+        val dir = File(System.getProperty("java.io.tmpdir") ?: "/tmp", "eco-update")
+        dir.deleteRecursively()
+        dir.mkdirs()
+        val written = ArrayList<File>()
+        try {
+            release.parts.forEachIndexed { index, part ->
+                lastStep = "part ${index + 1}/${release.parts.size}"; lastDetail = null
+                val partFile = File(dir, "part%02d".format(index))
+                val bytes = fetch(DRIVE + part.first + "&export=download")
+                if (part.second > 0 && bytes.size.toLong() != part.second)
+                    error("bytes ${bytes.size} expected ${part.second}")
+                partFile.writeBytes(bytes)
+                written.add(partFile)
+                onProgress(((index + 1) * 90) / release.parts.size)
+            }
+            val apk = File(dir, "eco-${release.version}.apk")
+            apk.outputStream().use { out -> written.forEach { part -> part.inputStream().use { it.copyTo(out, 64 * 1024) } } }
+            if (release.sha256.isNotBlank() && !sha256(apk).equals(release.sha256, ignoreCase = true)) {
+                lastStep = "hash"
+                lastDetail = "got ${sha256(apk).take(12)} expected ${release.sha256.take(12)}"
+                apk.delete()
+                written.forEach { it.delete() }
+                return@withContext null
+            }
+            written.forEach { it.delete() }
             onProgress(100)
-            target
-        }.getOrNull()
+            apk
+        } catch (t: Throwable) {
+            lastDetail = (t.message ?: t.javaClass.simpleName).take(120)
+            written.forEach { runCatching { it.delete() } }
+            null
+        }
     }
 
     /**
@@ -96,7 +207,6 @@ object Updater {
                     apk.inputStream().use { it.copyTo(out, 64 * 1024) }
                     session.fsync(out)
                 }
-                // the session's own commit: Android then shows its single install confirmation
                 session.commit(callback.intentSender)
             }
             true

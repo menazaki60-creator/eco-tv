@@ -71,6 +71,7 @@ fun NavyApp(controller: AppController) {
         when {
             controller.picker != null -> controller.closePicker()
             controller.fullscreen -> controller.enterFullscreen(false)
+            controller.showGuideScreen -> controller.closeGuideScreen()
             controller.showGroups -> controller.closeGroups()
             controller.showFeatures && !controller.firstRun -> controller.closeFeatures()
             controller.showCrashLog -> controller.closeCrashLog()
@@ -82,6 +83,9 @@ fun NavyApp(controller: AppController) {
     }
 
     TvScale {
+    // the home list keeps its place and its focus while playback or another screen is on top
+    val homeList = androidx.compose.foundation.lazy.rememberLazyListState()
+    var homeSig by remember { mutableStateOf("") }
     Box(Modifier.fillMaxSize().background(navyBackground())) {
         when {
             !controller.bootReady && !controller.firstRun -> com.navytv.player.ui.StartupSplash(accent)
@@ -94,6 +98,28 @@ fun NavyApp(controller: AppController) {
                 onStart = { controller.startFromFeatures() },
                 onClose = if (controller.firstRun) null else ({ controller.closeFeatures() })
             )
+
+            controller.showGuideScreen -> {
+                val from = remember { (System.currentTimeMillis() / 1800000L) * 1800000L - 1800000L }
+                val day = remember(controller.ui.guideReady, controller.ui.channels) {
+                    controller.guideDay(controller.ui.channels.take(40), from, from + 4L * 3600_000L)
+                }
+                com.navytv.player.ui.GuideScreen(
+                    ui = controller.ui,
+                    accent = accent,
+                    day = day,
+                    onSection = { id ->
+                        controller.closeGuideScreen()
+                        when (id) {
+                            "movies" -> controller.openSection("movies")
+                            "series" -> controller.openSection("shows")
+                            "live" -> controller.openSection("tv")
+                        }
+                    },
+                    onPlay = { ch -> controller.play(ch); controller.enterFullscreen(true) },
+                    onSettings = { controller.openSetup() }
+                )
+            }
 
             controller.showGroups -> com.navytv.player.ui.GroupsScreen(
                 channels = controller.allForManage(),
@@ -151,6 +177,9 @@ fun NavyApp(controller: AppController) {
                     context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()
                 }.getOrDefault(""),
                 onGuideRefresh = { controller.refreshGuide() },
+                guideState = controller.guideDiagnostics(),
+                hideDead = controller.hideDead,
+                onHideDead = { controller.toggleHideDead(it) },
                 onTheme = { controller.setTheme(it) },
                 onEpg = { controller.setEpgEnabled(it) },
                 onCity = { controller.setCity(it) },
@@ -177,6 +206,7 @@ fun NavyApp(controller: AppController) {
                     controller.enterFullscreen(true)
                 },
                 onSettings = { controller.openSetup() },
+                onGuideScreen = { controller.openGuideScreen() },
                 onLinkGuide = {
                     controller.ui.current?.let { channel -> controller.openGuidePicker(channel) }
                 },
@@ -196,7 +226,10 @@ fun NavyApp(controller: AppController) {
                 onCloseGuide = { controller.closeGuide() },
                 onFocusChannel = { controller.focusChannel(it) },
                 initialSection = controller.pendingSection,
-                onSectionConsumed = { controller.sectionConsumed() }
+                onSectionConsumed = { controller.sectionConsumed() },
+                listState = homeList,
+                listSig = homeSig,
+                onListSig = { homeSig = it }
             )
         }
         if (exitArmed) {

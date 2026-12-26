@@ -46,6 +46,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.exoplayer.ExoPlayer
 import com.navytv.player.data.Channel
+import kotlinx.coroutines.delay
 
 /**
  * The compact channel tree that opens over the picture. Groups are the top level, the group he is
@@ -57,19 +58,30 @@ fun ChannelTreeOverlay(
     accent: Color,
     onPick: (Channel) -> Unit,
     onClose: () -> Unit,
-    initialStage: Int = -1
+    initialStage: Int = -1,
+    /** one flat list of the group he is watching in: no drill-down, no levels */
+    flat: Boolean = false
 ) {
     // One popup that drills down in place: playlists, then a playlist's groups, then its channels.
-    // Left goes back one level, OK on a channel plays it and closes the popup. The popup keeps the
-    // same size the whole way, and its header names the level it is on.
+    // Each level keeps its own scroll position and the row he came from, so opening a group starts
+    // at the playing channel and going back up lands on the group he opened, never at the top.
     val current = ui.current
     val playlists = remember(ui.channels) { ui.channels.mapNotNull { it.playlist }.distinct() }
-    var level by remember { mutableStateOf(if (initialStage >= 0) initialStage else if (playlists.size > 1) 0 else 1) }
+    var level by remember { mutableStateOf(if (flat) 2 else if (initialStage >= 0) initialStage else if (playlists.size > 1) 0 else 1) }
     var playlist by remember { mutableStateOf(playlists.firstOrNull()) }
-    var group by remember(playlist) { mutableStateOf<String?>(null) }
-    val state = rememberLazyListState()
+    var group by remember(playlist) { mutableStateOf<String?>(if (flat) current?.group else null) }
+
+    val statePlaylists = rememberLazyListState()
+    val stateGroups = rememberLazyListState()
+    val stateChannels = rememberLazyListState()
+    val state = when (level) {
+        0 -> statePlaylists
+        1 -> stateGroups
+        else -> stateChannels
+    }
+    var pickPlaylist by remember { mutableStateOf(0) }
+    var pickGroup by remember { mutableStateOf(0) }
     val focus = remember { FocusRequester() }
-    var focusedGroup by remember { mutableStateOf<String?>(null) }
 
     val inPlaylist = remember(ui.channels, playlist, level) {
         if (playlist == null) ui.channels else ui.channels.filter { it.playlist == playlist }
@@ -82,16 +94,18 @@ fun ChannelTreeOverlay(
     }
     val channels = remember(inPlaylist, group) { inPlaylist.filter { it.group == group } }
 
-    LaunchedEffect(level, playlist, group) {
-        runCatching {
-            if (level == 2) {
-                val idx = channels.indexOfFirst { it.key == current?.key }
-                if (idx >= 0) state.scrollToItem((idx - 2).coerceAtLeast(0))
-            } else {
-                state.scrollToItem(0)
-            }
-            focus.requestFocus()
-        }
+    // the row this level should open on: the playlist and group he came from, the channel playing now
+    val playingIndex = remember(channels, current) { channels.indexOfFirst { it.key == current?.key } }
+    val target = when (level) {
+        0 -> pickPlaylist
+        1 -> pickGroup
+        else -> if (playingIndex >= 0) playingIndex else 0
+    }
+    LaunchedEffect(level, playlist, group, target) {
+        runCatching { state.scrollToItem((target - 2).coerceAtLeast(0)) }
+        // the row has to exist before it can take focus
+        delay(16)
+        runCatching { focus.requestFocus() }
     }
 
     val title = when (level) {
@@ -120,13 +134,17 @@ fun ChannelTreeOverlay(
                     .border(1.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
                     .padding(8.dp)
                     .onPreviewKeyEvent { e ->
-                        if (e.type == KeyEventType.KeyDown && e.key == Key.DirectionLeft) {
-                            when (level) {
-                                2 -> { group = null; level = 1; true }
-                                1 -> if (playlists.size > 1) { playlist = null; level = 0; true } else { onClose(); true }
+                        if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when (e.key) {
+                            // Left and Back both climb one level, and only close at the top
+                            Key.DirectionLeft, Key.Back -> when {
+                                flat -> { onClose(); true }
+                                level == 2 -> { group = null; level = 1; true }
+                                level == 1 -> if (playlists.size > 1) { playlist = null; level = 0; true } else { onClose(); true }
                                 else -> { onClose(); true }
                             }
-                        } else false
+                            else -> false
+                        }
                     }
             ) {
                 Row(Modifier.fillMaxWidth().height(30.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -145,8 +163,8 @@ fun ChannelTreeOverlay(
                                 accent = accent,
                                 open = false,
                                 indent = false,
-                                modifier = if (i == 0) Modifier.focusRequester(focus) else Modifier,
-                                onClick = { playlist = p; level = 1 }
+                                modifier = if (i == target) Modifier.focusRequester(focus) else Modifier,
+                                onClick = { pickPlaylist = i; playlist = p; level = 1 }
                             )
                         }
                         1 -> itemsIndexed(groupRows, key = { _, g -> g.first }) { i, (name, n) ->
@@ -156,8 +174,8 @@ fun ChannelTreeOverlay(
                                 accent = accent,
                                 open = false,
                                 indent = false,
-                                modifier = if (i == 0) Modifier.focusRequester(focus) else Modifier,
-                                onClick = { group = name; level = 2 }
+                                modifier = if (i == target) Modifier.focusRequester(focus) else Modifier,
+                                onClick = { pickGroup = i; group = name; level = 2 }
                             )
                         }
                         else -> itemsIndexed(channels, key = { _, c -> c.key }) { i, ch ->
@@ -167,7 +185,7 @@ fun ChannelTreeOverlay(
                                 accent = accent,
                                 open = false,
                                 indent = false,
-                                modifier = if (i == 0) Modifier.focusRequester(focus) else Modifier,
+                                modifier = if (i == target) Modifier.focusRequester(focus) else Modifier,
                                 channel = ch,
                                 number = ch.number,
                                 onClick = { onPick(ch) }

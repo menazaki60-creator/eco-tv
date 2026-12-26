@@ -31,7 +31,11 @@ class Prefs(context: Context) {
     var guideUrl: String
         // a build that shipped before the merged guide existed stored an empty string;
         // empty means "use the default", the same as never having set it
-        get() = sp.getString("guide_url", DEFAULT_GUIDE_URL)?.takeIf { it.isNotBlank() } ?: DEFAULT_GUIDE_URL
+        get() {
+            val stored = sp.getString("guide_url", DEFAULT_GUIDE_URL)?.takeIf { it.isNotBlank() } ?: DEFAULT_GUIDE_URL
+            // an install that still holds the old default moves to the merged guide on its own
+            return if (stored == FALLBACK_GUIDE_URL) DEFAULT_GUIDE_URL else stored
+        }
         set(value) = sp.edit().putString("guide_url", value).apply()
 
     /** true only when a guide URL has actually been set */
@@ -49,6 +53,11 @@ class Prefs(context: Context) {
     var autoLogos: Boolean
         get() = sp.getBoolean("auto_logos", true)
         set(value) = sp.edit().putBoolean("auto_logos", value).apply()
+
+    /** when the quiet update check last ran, so it runs at most once a day */
+    var updateCheckAt: Long
+        get() = sp.getLong("update_check_at", 0L)
+        set(value) = sp.edit().putLong("update_check_at", value).apply()
 
     var epgEnabled: Boolean
         get() = sp.getBoolean("epg_enabled", true)
@@ -89,6 +98,16 @@ class Prefs(context: Context) {
         set(value) = sp.edit().putStringSet("hidden_groups", value).apply()
 
     /** single channels he hid, as "playlist|name" */
+    /** channels that failed to play on this device, so a zap can skip them */
+    var deadChannels: Set<String>
+        get() = sp.getStringSet("dead_channels", emptySet()) ?: emptySet()
+        set(value) = sp.edit().putStringSet("dead_channels", value).apply()
+
+    /** hide the channels that failed to play, when the viewer asks for it */
+    var hideDead: Boolean
+        get() = sp.getBoolean("hide_dead", false)
+        set(value) = sp.edit().putBoolean("hide_dead", value).apply()
+
     var hiddenChannels: Set<String>
         get() = sp.getStringSet("hidden_channels", emptySet()) ?: emptySet()
         set(value) = sp.edit().putStringSet("hidden_channels", value).apply()
@@ -124,7 +143,12 @@ class Prefs(context: Context) {
          * The provider's own xmltv endpoint is never used - it may count against the
          * single connection the line allows.
          */
+        /** the guide the app uses: only the channels his list matches, extracted and merged by us */
         const val DEFAULT_GUIDE_URL =
+            "https://drive.usercontent.google.com/download?id=1ulzCfCUwG9eQPOEXL-7dch0VjDc54MES&export=download"
+
+        /** the older, larger guide: kept as the fallback when the merged one cannot be fetched */
+        const val FALLBACK_GUIDE_URL =
             "https://drive.usercontent.google.com/download?id=1EovIZQfKoJOcgoNSxE9ErsVV-U5mYwXU&export=download"
     }
 }

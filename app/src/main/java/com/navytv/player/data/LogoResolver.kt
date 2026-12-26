@@ -61,21 +61,22 @@ object LogoResolver {
      * only when the device has heap to spare; if it cannot be read, the app keeps working with the
      * bundled pack and the letter placeholder.
      */
-    fun warmRemote(context: Context) {
+    fun warmRemote(context: Context, countries: Set<String> = emptySet()) {
         if (!remoteStarted.compareAndSet(false, true)) return
-        val heap = Runtime.getRuntime().maxMemory()
-        if (heap < 192L * 1024 * 1024) return
         Thread({
             runCatching {
                 context.assets.open("logos.tsv.gz").use { raw ->
                     GZIPInputStream(raw, 32 * 1024).bufferedReader().useLines { lines ->
                         lines.forEach { line ->
-                            if (byKey.size > 20000) return@forEach
                             val a = line.indexOf('\t')
                             if (a <= 0) return@forEach
                             val b = line.indexOf('\t', a + 1)
                             if (b <= 0) return@forEach
-                            byKey[line.substring(0, a) + "|" + line.substring(a + 1, b)] = line.substring(b + 1)
+                            val cc = line.substring(a + 1, b)
+                            // only the countries his own list uses: a few thousand entries instead
+                            // of the whole library, so the index fits on a small TV box
+                            if (cc.isNotEmpty() && countries.isNotEmpty() && cc !in countries) return@forEach
+                            byKey[line.substring(0, a) + "|" + cc] = line.substring(b + 1)
                         }
                     }
                 }

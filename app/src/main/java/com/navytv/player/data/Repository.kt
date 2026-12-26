@@ -218,6 +218,10 @@ class Repository(private val context: Context, private val prefs: Prefs) {
         return Playlist(out, out.map { it.group }.distinct())
     }
 
+    /** size and last-modified of the cached guide, for the Settings diagnostic line */
+    fun guideFileInfo(): Pair<Long, Long> =
+        if (guideCache.exists()) guideCache.length() to guideCache.lastModified() else 0L to 0L
+
     fun cachedGuide(): Guide? {
         if (!guideCache.exists() || !guideStamp.exists()) return null
         val stamp = guideStamp.lastModified()

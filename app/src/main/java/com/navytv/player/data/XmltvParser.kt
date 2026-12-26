@@ -81,12 +81,12 @@ object XmltvParser {
         val normalized = HashMap<String, String>()
         for ((id, name) in displayNames) {
             val key = GuideMatcher.normalize(name)
-            if (key.isNotEmpty() && !normalized.containsKey(key)) normalized[key] = id
+            if (key.isNotEmpty() && !normalized.containsKey(key)) { normalized[key] = id; normalized[key.replace(" ", "")] = id }
         }
         // channels that really carry programmes win the name slot
         for (id in channelIds) {
             val byName = GuideMatcher.normalize(displayNames[id] ?: id)
-            if (byName.isNotEmpty()) normalized[byName] = id
+            if (byName.isNotEmpty()) { normalized[byName] = id; normalized[byName.replace(" ", "")] = id }
             val byId = GuideMatcher.normalize(id)
             if (byId.isNotEmpty() && byId != byName) normalized[byId] = id
         }

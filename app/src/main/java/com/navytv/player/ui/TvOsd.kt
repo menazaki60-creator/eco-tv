@@ -124,7 +124,8 @@ fun MainUi.toOsd(): TvOsdUiState {
     return TvOsdUiState(
         channelNumber = current?.number,
         channelName = current?.name?.let { channelLabel(it) },
-        logoUrl = current?.logo,
+        // the playlist's own tvg-logo first, then the logo index; the number stands in only when both are empty
+        logoUrl = current?.let { com.navytv.player.data.Memo.logo(it) } ?: current?.logo,
         badge = badge,
         satTag = current?.group,
         programmeTitle = now?.title ?: current?.name?.let { channelLabel(it) },

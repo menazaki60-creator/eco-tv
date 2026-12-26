@@ -80,6 +80,9 @@ fun SetupScreen(
     onCheckUpdate: () -> Unit = {},
     onInstallUpdate: () -> Unit = {},
     onGuideRefresh: () -> Unit = {},
+    guideState: String = "",
+    hideDead: Boolean = false,
+    onHideDead: (Boolean) -> Unit = {},
     onTheme: (String) -> Unit,
     onEpg: (Boolean) -> Unit,
     onCity: (String) -> Unit,
@@ -238,6 +241,10 @@ fun SetupScreen(
                 ActionButton(if (autoLogos) "اللوجوهات: شغال" else "اللوجوهات: مطفي", if (autoLogos) accent else Accents.silver, enabled = true) {
                     onAutoLogos(!autoLogos)
                 }
+                Spacer(Modifier.width(8.dp))
+                ActionButton(if (hideDead) "إخفاء المتوقفة: شغال" else "إخفاء المتوقفة: مطفي", if (hideDead) accent else Accents.silver, enabled = true) {
+                    onHideDead(!hideDead)
+                }
             }
             Spacer(Modifier.height(4.dp))
             Label(
@@ -258,6 +265,10 @@ fun SetupScreen(
                 }
                 Spacer(Modifier.width(8.dp))
                 ActionButton("تحديث القائمة", accent, enabled = true) { onRefreshList() }
+                if (guideState.isNotBlank()) {
+                    Spacer(Modifier.width(12.dp))
+                    Label(guideState.replace("\n", "  ·  "), 8.sp, Navy.dimmer, maxLines = 3)
+                }
                 Spacer(Modifier.width(8.dp))
                 ActionButton("الجروبات", accent, enabled = true) { onGroups() }
                 Spacer(Modifier.width(8.dp))
@@ -289,6 +300,13 @@ fun SetupScreen(
                 Label(updateLine, 9.sp, if (updateVersion != null) accent else Navy.dimmer, maxLines = 2)
             }
             Spacer(Modifier.height(10.dp))
+            androidx.compose.foundation.Image(
+                painter = androidx.compose.ui.res.painterResource(id = com.navytv.player.R.drawable.eco_logo),
+                contentDescription = null,
+                modifier = Modifier.height(64.dp),
+                contentScale = androidx.compose.ui.layout.ContentScale.Fit
+            )
+            Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.width(3.dp).height(14.dp).background(accent))
                 Spacer(Modifier.width(8.dp))
@@ -296,7 +314,7 @@ fun SetupScreen(
                 Spacer(Modifier.width(10.dp))
                 ActionButton("المميزات", Accents.silver, enabled = true) { onFeatures() }
                 Spacer(Modifier.width(8.dp))
-                Label(if (version.isBlank()) "" else "Eco TV $version", 10.sp, accent, FontWeight.Medium)
+                Label(if (version.isBlank()) "" else "ECO $version", 10.sp, accent, FontWeight.Medium)
             }
             Spacer(Modifier.height(6.dp))
             Label(

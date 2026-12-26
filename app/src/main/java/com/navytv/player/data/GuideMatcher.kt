@@ -26,8 +26,20 @@ object GuideMatcher {
         s = QUALITY.replace(s, " ")
         s = NOISE.replace(s, " ")
         s = s.replace(Regex("[^a-z0-9\\u0600-\\u06FF]+"), " ")
-        return s.trim().replace(Regex("\\s+"), " ")
+        s = s.trim().replace(Regex("\\s+"), " ")
+        // the merged guide writes the country into the name ("Al Jadeed.ae", "OSN Comedy.uk")
+        val parts = s.split(' ')
+        if (parts.size > 1 && parts.last() in COUNTRY_CODES) s = parts.dropLast(1).joinToString(" ")
+        return s
     }
+
+    private val COUNTRY_CODES = setOf(
+        "ae","uk","us","eg","sa","lb","qa","kw","bh","om","ye","jo","sy","iq","ps","ma","dz","tn",
+        "ly","sd","mr","so","tr","ir","ca","fr","de","it","es","nl","ru","cn","jp","kr","in","pk",
+        "br","au","se","be","ch","gr","pt","pl","ua","ro","hu","ie","fi","hr","rs","bg","al","am",
+        "ge","az","kz","id","my","th","ph","vn","sg","bd","lk","ke","gh","et","ng","za","nz","mx",
+        "ar","cl","co","pe","ve","dk","no","at","il","mt","cy","is","lt","lv","ee","si","sk","cz"
+    )
 
     fun match(channel: Channel, guide: Guide, manual: Map<String, String>): String? {
         manual[channel.key]?.let { id ->
@@ -37,7 +49,11 @@ object GuideMatcher {
             if (guide.programmes.containsKey(id) || guide.displayNames.containsKey(id)) return id
         }
         val byName = normalize(channel.name)
-        if (byName.isNotEmpty()) guide.normalizedIndex[byName]?.let { return it }
+        if (byName.isNotEmpty()) {
+            guide.normalizedIndex[byName]?.let { return it }
+            // "Al Jadeed" against "AlJadeed": the same name with the spaces taken out
+            guide.normalizedIndex[byName.replace(" ", "")]?.let { return it }
+        }
         channel.tvgName?.let { tn ->
             val byTvg = normalize(tn)
             if (byTvg.isNotEmpty() && byTvg != byName) guide.normalizedIndex[byTvg]?.let { return it }

@@ -74,9 +74,49 @@ class AppController(private val context: Context) {
     private val guideIds = HashMap<String, String?>()
     private var loadJob: kotlinx.coroutines.Job? = null
 
+    /** how many channels this zap has skipped already, so a bad group cannot spin */
+    private var failedHops = 0
+
     private val playerListener = object : Player.Listener {
         override fun onPlayerError(error: PlaybackException) {
             ui = ui.copy(stats = ui.stats.copy(state = "Error " + error.errorCodeName))
+            val channel = ui.current ?: return
+            // a dead stream says so on screen, is remembered, and the zap moves on by itself
+            ui = ui.copy(error = "القناة لا تعمل")
+            prefs.deadChannels = prefs.deadChannels + channel.key
+            if (failedHops < 3) {
+                failedHops++
+                scope.launch {
+                    delay(1500)
+                    if (ui.current?.key == channel.key) hopToNextWorking(channel)
+                }
+            }
+        }
+
+        override fun onPlaybackStateChanged(state: Int) {
+            if (state == Player.STATE_READY) {
+                failedHops = 0
+                if (ui.error == "القناة لا تعمل") ui = ui.copy(error = null)
+            }
+        }
+    }
+
+    /**
+     * The next channel that is not already known to be dead, in the order the list shows. The
+     * engine closes the failing stream before opening the next one, so there is never a second
+     * connection open.
+     */
+    private fun hopToNextWorking(failed: Channel) {
+        val inGroup = ui.channels.filter { it.group == failed.group }
+        val list = if (inGroup.size > 1) inGroup else ui.channels
+        val start = list.indexOfFirst { it.key == failed.key }
+        if (start < 0) return
+        for (i in 1..list.size) {
+            val next = list[(start + i) % list.size]
+            if (next.key == failed.key) break
+            if (next.key in prefs.deadChannels) continue
+            play(next)
+            return
         }
     }
 
@@ -94,10 +134,14 @@ class AppController(private val context: Context) {
             prefs.activePlaylistId = "free"
             prefs.sourceMode = "m3u"
         }
+        // the very first frame is a loading frame: an empty list is never the opening state
+        ui = ui.copy(loading = true)
         com.navytv.player.ui.Navy.apply(com.navytv.player.ui.Themes.of(prefs.theme))
         com.navytv.player.data.DisplayOptions.cleanNames.value = prefs.cleanNames
         com.navytv.player.data.DisplayOptions.autoLogos.value = prefs.autoLogos
         scope.launch {
+            // nothing ticks behind the list until the list is actually there
+            while (isActive && !bootReady) delay(200)
             while (isActive) {
                 runCatching { refresh() }
                 delay(5000)
@@ -125,16 +169,26 @@ class AppController(private val context: Context) {
      * refreshed behind it and swapped in when it lands. A slow or dead network changes nothing
      * on screen except a small line in the header.
      */
+    /** how long each startup phase actually took on this device, for the Settings line */
+    val bootTimings = linkedMapOf<String, Long>()
+    private fun mark(phase: String, since: Long) {
+        bootTimings[phase] = (bootTimings[phase] ?: 0L) + (System.currentTimeMillis() - since)
+    }
+
     private suspend fun boot() {
+        val tStart = System.currentTimeMillis()
         val mode = prefs.sourceMode
         val enabled = prefs.playlists.filter { it.enabled }
         val cached = withContext(Dispatchers.IO) {
             repo.cachedMerged(enabled)
                 ?: if (mode == "xtream") repo.cachedXtream() else repo.cachedPlaylist()
         }
+        mark("قراءة القائمة", tStart)
         if (cached != null) {
+            val tApply = System.currentTimeMillis()
             applyPlaylist(cached)
             resumeLast()
+            mark("عرض القائمة", tApply)
         } else if (enabled.isEmpty() && ((mode == "xtream" && prefs.xtHost.isBlank()) || (mode != "xtream" && prefs.playlistUrl.isBlank()))) {
             firstRun = true
             showFeatures = true
@@ -143,18 +197,30 @@ class AppController(private val context: Context) {
             return
         }
         bootReady = true
+        mark("البداية", tStart)
         // the guide fills in behind the list: it never holds the first frame
         scope.launch { runCatching { applyCachedGuide() } }
+        // a fresh install has no guide on disk, so the first one is fetched here, off the first frame
+        scope.launch {
+            delay(2500)
+            if (epgOn && !ui.guideReady && !guideRefreshing) runCatching { refreshGuide() }
+        }
         refreshSource(showLoader = cached == null)
         // the logo index is opened only after the first frame, never on the startup path
         scope.launch {
             delay(1200)
             runCatching { com.navytv.player.data.LogoResolver.warm(context) }
             delay(3000)
-            runCatching { com.navytv.player.data.LogoResolver.warmRemote(context) }
+            runCatching {
+                val countries = allChannels.mapNotNull { com.navytv.player.data.ChannelMeta.iso(it) }.toSet()
+                com.navytv.player.data.LogoResolver.warmRemote(context, countries)
+            }
         }
-        // the update check runs behind everything, after the picture is up
-        scope.launch { runCatching { checkForUpdate() } }
+        // the update check waits until the list has been usable for a while
+        scope.launch {
+            delay(30000)
+            runCatching { checkForUpdate() }
+        }
     }
 
     /**
@@ -208,12 +274,19 @@ class AppController(private val context: Context) {
     /** asks GitHub for the latest release; silent when there is nothing new or no network */
     fun checkForUpdate(manual: Boolean = false) {
         if (updateBusy) return
+        // quiet checks run at most once a day; a manual check always runs
+        if (!manual && System.currentTimeMillis() - prefs.updateCheckAt < 24L * 3600_000L) return
+        prefs.updateCheckAt = System.currentTimeMillis()
         scope.launch {
             updateBusy = true
             if (manual) updateLine = "جاري الفحص"
             val release = com.navytv.player.data.Updater.latest()
             val current = versionName()
-            if (release != null && com.navytv.player.data.Updater.isNewer(release.version, current)) {
+            val currentCode = runCatching {
+                context.packageManager.getPackageInfo(context.packageName, 0).longVersionCode.toInt()
+            }.getOrDefault(0)
+            // only a strictly newer versionCode speaks; anything else stays quiet
+            if (release != null && release.versionCode > currentCode) {
                 updateRelease = release
                 updateVersion = release.version
                 updateLine = "في نسخة جديدة $current ← ${release.version}"
@@ -226,6 +299,12 @@ class AppController(private val context: Context) {
         }
     }
 
+    /** true once this app is allowed to install packages on this device */
+    private fun canInstallPackages(): Boolean = runCatching {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O)
+            context.packageManager.canRequestPackageInstalls() else true
+    }.getOrDefault(true)
+
     /** downloads the release apk and hands it to the system installer */
     fun installUpdate() {
         val release = updateRelease ?: return
@@ -235,7 +314,19 @@ class AppController(private val context: Context) {
             updateLine = "جاري تنزيل التحديث"
             val file = com.navytv.player.data.Updater.download(release) { }
             if (file == null) {
-                updateLine = "التنزيل ما نجح"
+                // say which step failed and what came back, instead of one generic line
+                val step = com.navytv.player.data.Updater.lastStep ?: "?"
+                val detail = com.navytv.player.data.Updater.lastDetail ?: "?"
+                updateLine = "فشل: $step · $detail"
+            } else if (!canInstallPackages()) {
+                // first time only: Android needs this app allowed to install, so open that screen
+                updateLine = "اسمح للتطبيق بتثبيت التطبيقات ثم اضغط تحديث"
+                runCatching {
+                    val intent = android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                        .setData(android.net.Uri.parse("package:" + context.packageName))
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    context.startActivity(intent)
+                }
             } else {
                 updateLine = "جاري التركيب"
                 com.navytv.player.data.Updater.install(context, file)
@@ -265,15 +356,58 @@ class AppController(private val context: Context) {
     var guideRefreshing by mutableStateOf(false)
         private set
 
+    /** what the guide actually did on this device, for the Settings diagnostic line */
+    var guideFetchAt by mutableStateOf(0L)
+        private set
+    var guideFetchError by mutableStateOf<String?>(null)
+        private set
+    var guideChannelCount by mutableStateOf(0)
+        private set
+    var guideMatchedCount by mutableStateOf(0)
+        private set
+
+    fun guideDiagnostics(): String {
+        val (size, modified) = runCatching { repo.guideFileInfo() }.getOrDefault(0L to 0L)
+        fun ago(ms: Long): String {
+            if (ms <= 0) return "—"
+            val min = (System.currentTimeMillis() - ms) / 60000
+            return when {
+                min < 1 -> "الآن"
+                min < 60 -> "$min د"
+                min < 1440 -> "${min / 60} س"
+                else -> "${min / 1440} ي"
+            }
+        }
+        val file = if (size > 0) "%.1f MB · قبل %s".format(size / 1048576f, ago(modified)) else "ما في ملف"
+        val fetch = if (guideFetchAt > 0) "قبل ${ago(guideFetchAt)}" else "ما صار"
+        val err = guideFetchError?.take(60) ?: "—"
+        val timings = bootTimings.entries.joinToString(" · ") { "${it.key} ${it.value}ms" }
+        val upd = com.navytv.player.data.Updater.lastStep?.let { st ->
+            "تحديث: $st · " + (com.navytv.player.data.Updater.lastDetail ?: "—")
+        } ?: "تحديث: —"
+        return "الدليل: $file\nآخر تحميل: $fetch\nبرامج: $guideChannelCount · قنوات مربوطة: $guideMatchedCount\nخطأ: $err\n$upd\nالبداية: $timings"
+    }
+
     /** The one path that downloads the guide. Runs from Settings, never from the list. */
     fun refreshGuide() {
         if (guideRefreshing || prefs.guideUrl.isBlank()) return
         scope.launch {
             guideRefreshing = true
             ui = ui.copy(guideError = null)
-            runCatching { repo.loadGuide(prefs.guideUrl, force = true) }
-                .onSuccess { applyGuide(it) }
-                .onFailure { ui = ui.copy(guideError = it.message ?: "could not load the guide") }
+            guideFetchAt = System.currentTimeMillis()
+            val primary = runCatching { repo.loadGuide(prefs.guideUrl, force = true) }
+            val result = primary.recoverCatching {
+                // the merged guide failed: fall back to the older one rather than leave him with nothing
+                if (prefs.guideUrl != com.navytv.player.data.Prefs.FALLBACK_GUIDE_URL)
+                    repo.loadGuide(com.navytv.player.data.Prefs.FALLBACK_GUIDE_URL, force = true)
+                else throw it
+            }
+            result
+                .onSuccess { guideFetchError = null; applyGuide(it) }
+                .onFailure {
+                    guideFetchError = (it.message ?: "could not load the guide").take(80)
+                    ui = ui.copy(guideError = it.message ?: "could not load the guide")
+                }
             guideRefreshing = false
         }
     }
@@ -299,11 +433,27 @@ class AppController(private val context: Context) {
 
     private fun channelKey(channel: Channel): String = (channel.playlist ?: "") + "|" + channel.name
 
+    /** hide the channels that failed to play, when the viewer turns that on in Settings */
+    var hideDead by mutableStateOf(prefs.hideDead)
+        private set
+
+    fun toggleHideDead(on: Boolean) {
+        hideDead = on
+        prefs.hideDead = on
+        ui = ui.copy(channels = visible(allChannels))
+        refresh()
+    }
+
+    fun isDead(channel: Channel): Boolean = channel.key in prefs.deadChannels
+
     private fun visible(list: List<Channel>): List<Channel> {
         val hiddenGroups = prefs.hiddenGroups
         val hiddenChannels = prefs.hiddenChannels
-        if (hiddenGroups.isEmpty() && hiddenChannels.isEmpty()) return list
-        return list.filter { groupKey(it) !in hiddenGroups && channelKey(it) !in hiddenChannels }
+        val dead = if (hideDead) prefs.deadChannels else emptySet()
+        if (hiddenGroups.isEmpty() && hiddenChannels.isEmpty() && dead.isEmpty()) return list
+        return list.filter {
+            groupKey(it) !in hiddenGroups && channelKey(it) !in hiddenChannels && it.key !in dead
+        }
     }
 
     /** hide or show one channel; it stays in the playlist and comes back on restore */
@@ -343,6 +493,14 @@ class AppController(private val context: Context) {
     fun groupsOf(playlist: String?): List<String> =
         allChannels.filter { it.playlist == playlist }.map { it.group }.distinct()
 
+    /** the TiviMate-style Guide screen: its own screen, reached from the rail */
+    var showGuideScreen by mutableStateOf(false)
+        private set
+
+    fun openGuideScreen() { showGuideScreen = true }
+
+    fun closeGuideScreen() { showGuideScreen = false }
+
     var showGroups by mutableStateOf(false)
         private set
 
@@ -351,14 +509,16 @@ class AppController(private val context: Context) {
     fun closeGroups() { showGroups = false }
 
     private fun applyPlaylist(playlist: com.navytv.player.data.Playlist) {
-        allChannels = playlist.channels
+        // MBC, OSN and the news brands get their own group; everything else keeps its country
+        val grouped = playlist.channels.map { it.copy(group = com.navytv.player.data.GroupRules.groupFor(it)) }
+        allChannels = grouped
         ui = ui.copy(
-            channels = visible(playlist.channels),
-            groups = visible(playlist.channels).map { it.group }.distinct(),
+            channels = visible(grouped),
+            groups = visible(grouped).map { it.group }.distinct(),
             loading = false,
             error = null
         )
-        scope.launch(Dispatchers.IO) { runCatching { com.navytv.player.data.Memo.warm(playlist.channels) } }
+        scope.launch(Dispatchers.IO) { runCatching { com.navytv.player.data.Memo.warm(grouped) } }
         rematch()
         refresh()
     }
@@ -368,8 +528,10 @@ class AppController(private val context: Context) {
         val options = g.channelIds
             .map { id -> id to (g.displayNames[id] ?: id) }
             .sortedBy { it.second.lowercase() }
+        guideChannelCount = g.programmes.size
         ui = ui.copy(guideReady = true, guideChannels = options)
         rematch()
+        guideMatchedCount = guideIds.count { it.value != null }
         refresh()
     }
 
@@ -943,6 +1105,17 @@ class AppController(private val context: Context) {
         )
         play(channel)
         enterFullscreen(true)
+    }
+
+    /** a window of programmes for the channels on screen, keyed by channel key, for the grid */
+    fun guideDay(channels: List<Channel>, fromMs: Long, toMs: Long): Map<String, List<com.navytv.player.data.Programme>> {
+        val g = guide ?: return emptyMap()
+        val out = HashMap<String, List<com.navytv.player.data.Programme>>(channels.size)
+        for (c in channels) {
+            val id = guideIds[c.key] ?: com.navytv.player.data.GuideMatcher.match(c, g, prefs.manualMap)
+            out[c.key] = runCatching { g.day(id, fromMs, toMs) }.getOrDefault(emptyList())
+        }
+        return out
     }
 
     /** The guide list reads the cached guide on the device; it never touches the network. */
